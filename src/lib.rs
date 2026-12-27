@@ -287,6 +287,8 @@ macro_rules! oid {
 const PRINTABLE_CHARS: &str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'()+,-./:=? ";
 
+const MAX_DER_NESTING_DEPTH: usize = 64;
+
 #[cfg(test)]
 const KNOWN_TAGS: &[u8] = &[
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0c, 0x10, 0x11, 0x13, 0x14, 0x16, 0x17, 0x18, 0x1c, 0x1e,
@@ -319,6 +321,9 @@ pub enum ASN1DecodeErr {
     Incomplete,
     #[error("Value overflow")]
     Overflow,
+    /// The input exceeds the supported nesting depth of 64 levels.
+    #[error("ASN1 nesting exceeds the maximum supported depth of 64 levels")]
+    NestingTooDeep,
 }
 
 /// An error that can arise encoding ASN.1 primitive blocks.
@@ -334,11 +339,19 @@ pub enum ASN1EncodeErr {
 
 /// Translate a binary blob into a series of `ASN1Block`s, or provide an
 /// error if it didn't work.
+///
+/// Decoding permits up to 64 levels of nested SEQUENCE, SET, and constructed
+/// non-universal blocks. For example, 64 SEQUENCE wrappers around a primitive
+/// block are accepted, but 65 wrappers return [`ASN1DecodeErr::NestingTooDeep`].
 pub fn from_der(i: &[u8]) -> Result<Vec<ASN1Block>, ASN1DecodeErr> {
-    from_der_(i, 0)
+    from_der_(i, 0, 0)
 }
 
-fn from_der_(i: &[u8], start_offset: usize) -> Result<Vec<ASN1Block>, ASN1DecodeErr> {
+fn from_der_(i: &[u8], start_offset: usize, depth: usize) -> Result<Vec<ASN1Block>, ASN1DecodeErr> {
+    if depth > MAX_DER_NESTING_DEPTH {
+        return Err(ASN1DecodeErr::NestingTooDeep);
+    }
+
     let mut result: Vec<ASN1Block> = Vec::new();
     let mut index: usize = 0;
     let len = i.len();
@@ -358,8 +371,8 @@ fn from_der_(i: &[u8], start_offset: usize) -> Result<Vec<ASN1Block>, ASN1Decode
         if class != ASN1Class::Universal {
             if constructed {
                 // Try to read as explicitly tagged
-                if let Ok(mut items) = from_der_(body, start_offset + index) {
-                    if items.len() == 1 {
+                match from_der_(body, start_offset + index, depth + 1) {
+                    Ok(mut items) if items.len() == 1 => {
                         result.push(ASN1Block::Explicit(
                             class,
                             soff,
@@ -369,6 +382,10 @@ fn from_der_(i: &[u8], start_offset: usize) -> Result<Vec<ASN1Block>, ASN1Decode
                         index += len;
                         continue;
                     }
+                    Err(ASN1DecodeErr::NestingTooDeep) => {
+                        return Err(ASN1DecodeErr::NestingTooDeep);
+                    }
+                    _ => {}
                 }
             }
             result.push(ASN1Block::Unknown(
@@ -452,15 +469,15 @@ fn from_der_(i: &[u8], start_offset: usize) -> Result<Vec<ASN1Block>, ASN1Decode
                 Err(e) => return Err(ASN1DecodeErr::UTF8DecodeFailure(e.utf8_error())),
             },
             // SEQUENCE
-            Some(0x10) => match from_der_(body, start_offset + index) {
-                Ok(items) => result.push(ASN1Block::Sequence(soff, items)),
-                Err(e) => return Err(e),
-            },
+            Some(0x10) => {
+                let items = from_der_(body, start_offset + index, depth + 1)?;
+                result.push(ASN1Block::Sequence(soff, items));
+            }
             // SET
-            Some(0x11) => match from_der_(body, start_offset + index) {
-                Ok(items) => result.push(ASN1Block::Set(soff, items)),
-                Err(e) => return Err(e),
-            },
+            Some(0x11) => {
+                let items = from_der_(body, start_offset + index, depth + 1)?;
+                result.push(ASN1Block::Set(soff, items));
+            }
             // PRINTABLE STRING
             Some(0x13) => {
                 let mut res = String::new();
@@ -1052,6 +1069,8 @@ impl<T: FromASN1> FromASN1WithBody for T {
 
 /// Automatically decode a type via DER encoding, assuming that the type
 /// is a member of `FromASN1` or `FromASN1WithBody`.
+///
+/// The nesting limit documented in [`from_der`] applies before the type is decoded.
 pub fn der_decode<T: FromASN1WithBody>(v: &[u8]) -> Result<T, T::Error> {
     let vs = from_der(v)?;
     T::from_asn1_with_body(&vs, v).map(|(a, _)| a)
@@ -1478,7 +1497,7 @@ mod tests {
                 resvec.remove(0);
                 resvec.remove(0);
                 assert_eq!(String::from_utf8(resvec).unwrap(), s);
-                match from_der_(vec, 0) {
+                match from_der_(vec, 0, 0) {
                     Err(_) => assert_eq!(format!("Broken [reparse]: {}", d), s),
                     Ok(mut vec) => {
                         assert_eq!(vec.len(), 1);
