@@ -610,7 +610,7 @@ fn decode_tag(i: &[u8], index: &mut usize) -> Result<(BigUint, bool, ASN1Class),
 }
 
 fn decode_base127(i: &[u8], index: &mut usize) -> Result<BigUint, ASN1DecodeErr> {
-    let mut res = BigUint::zero();
+    let mut digits = Vec::new();
 
     loop {
         if *index >= i.len() {
@@ -620,9 +620,11 @@ fn decode_base127(i: &[u8], index: &mut usize) -> Result<BigUint, ASN1DecodeErr>
         let nextbyte = i[*index];
 
         *index += 1;
-        res = (res << 7) + BigUint::from(nextbyte & 0x7f);
+        digits.push(nextbyte & 0x7f);
         if (nextbyte & 0x80) == 0 {
-            return Ok(res);
+            // Convert once instead of repeatedly shifting an ever-growing
+            // BigUint, which takes quadratic time for long identifiers.
+            return BigUint::from_radix_be(&digits, 128).ok_or(ASN1DecodeErr::Overflow);
         }
     }
 }
